@@ -1,0 +1,12 @@
+# hstu-attn-mars 运行依赖（单一事实源；精确版本锁定）
+#
+# 纯 Python 包（py3-none-any）：无 native 构建依赖；hcTriton kernel 运行时
+# JIT 编译（需 /opt/hpcc 工具链在位）。
+# 以下依赖由 Mars HTHPCC 平台环境提供（厂商构建轮子，非 PyPI 可解析）；
+# 离线安装见 mars/scripts/install_deps.sh（--no-index --find-links wheelhouse）。
+# mars/ 目录允许记录 SDK 版本（仓内唯一载体之一，另见 AGENTS.md §1）。
+
+torch==2.13.1+torch2.13.1-hpcc3.10.2.6
+triton==3.6.0+mars3.10.2.6
+
+# 测试依赖：仅 torch + Python 标准库（无 pytest 依赖，测试脚本自含断言）

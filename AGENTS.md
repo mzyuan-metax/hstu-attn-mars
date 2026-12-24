@@ -9,7 +9,7 @@
   版本线 **1.0**（`hstu_attn/__init__.py` 的 `__version__`）。
 - **Mars 版本**：`hstu_attn1.0-hpcc3.10.2.6`（wheel 本地版本段同此，setuptools
   规范化后以 `pip install` 实测为准）。
-- **目标栈**：Mars HTHPCC（hpcc），GPU 架构 htcore1000（X201）。
+- **目标栈**：Mars HTHPCC（hpcc），GPU 架构 htcore1000。
 - **移植概要**：参考 HSTU attention 包为预编译 native wheel（CUDA 风格内核，
   厂商构建），其内核源不可得。本移植保留其 **Python API 契约**（函数签名、
   参数校验、错误文案、autograd 形态），内核以 **hcTriton 重写**为 varlen
@@ -34,11 +34,17 @@
 - `hstu_attn/kernels.py` — hcTriton varlen 前向/后向 kernel 与 host 启动器
 - `hstu_attn/reference.py` — 纯 PyTorch fp32 参考实现（CPU/GPU 可跑，
   含解析梯度），语义基准与单测基准
-- `tests/test_reference_cpu.py` — CPU 单测（参考自洽/掩码结构/接口校验）
-- `tests/test_gpu_track_a.py` — GPU 双轨 A：kernel vs fp32 参考全配置
-- `tests/dump_hstu.py` — 确定性配置电池 + dump harness（仅用公共 API，
+- `mars/PROMPT.md` — 完整提示词（环境检测/编译/安装/Demo/测试/收尾）
+- `mars/requirements.txt` — 运行依赖单一事实源（精确版本）
+- `mars/reports/ops-coverage.md` / `api-coverage.md` — 五类覆盖清单
+  （本项目涉及算子 + 函数 API 两类）
+- `mars/scripts/install_deps.sh` — 依赖安装（离线感知）
+- `mars/tests/run_all.sh` — 功能测试一键入口（HPCC_PATH 自动 export）
+- `mars/tests/test_reference_cpu.py` — CPU 单测（参考自洽/掩码结构/接口校验）
+- `mars/tests/test_gpu_track_a.py` — GPU 双轨 A：kernel vs fp32 参考全配置
+- `mars/tests/dump_hstu.py` — 确定性配置电池 + dump harness（仅用公共 API，
   同一脚本可在参考 oracle 环境与本移植环境双跑）
-- `tests/compare_dumps.py` — 双轨 B：两份 dump 目录逐项比对
+- `mars/tests/compare_dumps.py` — 双轨 B：两份 dump 目录逐项比对
 
 ## 4. 构建指南
 
@@ -167,19 +173,29 @@ export PYTHONPATH=$HOME/fa-venv/lib/python3.12/site-packages
    kernel 不一致，实为默认值差异）。
 2. 共享 GPU 上并发负载可致 CUDA 上下文创建排队变慢（queue block 创建超时重试），
    功能测试遇超时先查 `ht-smi` 负载再疑 kernel。
+3. **CPU 契约测试不得对已支持路径传 CPU 张量**：flash 路径（jagged_mask=None）
+   支持后，旧「flash stub raises」检查会穿透到 kernel 启动器，在 CPU 张量上
+   报 Triton "Pointer argument cannot be accessed"（非契约异常）——接口校验
+   测试应改用显式 `jagged_mask` 拒绝路径（2026-12-24 测试闭环修复）。
+4. 厂商 oracle venv 借共享 torch：运行 `dump_hstu.py` 须
+   `PYTHONPATH=$HOME/fa-venv/lib/python3.12/site-packages`（run_all.sh 已自动处理）。
 
 ## 6. 验证状态（真卡已完成）
 
-环境：Mars X201（htcore1000，64-lane warp），HTHPCC SDK 3.10.2.6，
-torch 2.13.0+torch2.13-hpcc3.10.2.6，triton 3.6.0+mars（hcTriton），Python 3.12。
+环境：Mars GPU（htcore1000，64-lane warp），HTHPCC SDK 3.10.2.6，
+torch 2.13.1+torch2.13.1-hpcc3.10.2.6，triton 3.6.0+mars3.10.2.6（hcTriton），Python 3.12。
+venv-hstu 安装物与 HEAD 逐字节一致（md5 核对，2026-12-24）。
 
-### 6.1 CPU 单测（`tests/test_reference_cpu.py`）
+### 6.1 CPU 单测（`mars/tests/test_reference_cpu.py`）
 
-41/41 PASS：参考 fwd/bwd 自洽（5 种窗口 × autograd 对照）、掩码结构性质
+35/35 PASS（2026-12-24 复跑）：参考 fwd/bwd 自洽（5 种窗口 × autograd 对照，
+20 项）、掩码结构性质
 （delta 因果/全/局部/ctx 双向/target 组内因果 tgs1/tgs2）、接口校验契约、
 silu 逐点锚点（vs softmax 区分）。
+注：flash 路径支持后旧「flash stub raises」检查失效（穿透至 kernel 启动器），
+已改为显式 `jagged_mask` 拒绝契约（§5.3-3）。
 
-### 6.2 双轨 A：kernel vs fp32 torch 参考（`tests/test_gpu_track_a.py`）
+### 6.2 双轨 A：kernel vs fp32 torch 参考（`mars/tests/test_gpu_track_a.py`）
 
 **64/64 PASS**（判过线 fp16 ≤2e-2 / bf16 ≤5e-2，梯度容差 max(2e-2, 5%·|ref|)）：
 
@@ -195,7 +211,7 @@ silu 逐点锚点（vs softmax 区分）。
 | qkvpacked | varlen 等价 + bwd 有限性 | 2/2 |
 | ctx/tgt bwd | 方形 ctx/tgt 反向 vs 解析梯度 | 含于上 |
 
-### 6.3 双轨 B：vs 厂商参考 oracle（`tests/dump_hstu.py` + `compare_dumps.py`）
+### 6.3 双轨 B：vs 厂商参考 oracle（`mars/tests/dump_hstu.py` + `compare_dumps.py`）
 
 同一确定性配置电池（seed 固定）在厂商 oracle venv 与本移植 venv 双跑，
 逐配置比对 out/dq/dk/dv（容差 2e-2 abs 或 2e-2 rel）：**14/14 PASS，0 FAIL**。
@@ -216,6 +232,20 @@ silu 逐点锚点（vs softmax 区分）。
 SKIP 2 项（错误契约一致）：hd32（厂商构建报 "head_size should be 64, 128,
 or 256"——见 §5.1-11；本移植超集支持 32，Track A 对 fp32 参考验证）、
 vdim（双方同文案拒绝）。
+
+### 6.4 测试覆盖明细（2026-12-24 功能测试闭环）
+
+- **一键复现**：`bash mars/tests/run_all.sh`（GPU 卡经 `flock` 排队；
+  HPCC_PATH/PYTHONPATH 自动 export；厂商 oracle venv 在位时自动跑双轨 B）。
+- **结果**：CPU 35/35、双轨 A 64/64、双轨 B 14/14 PASS + 2 错误契约 SKIP，
+  全绿（日志存档工作区 evidence/）。
+- **清单文件**：`mars/reports/ops-coverage.md`（算子 16/23 = 69.6%）、
+  `mars/reports/api-coverage.md`（函数级 5/5 = 100%，参数级 35/48 = 72.9%，
+  错误契约 11/11）。不涉及 CLI/服务/Web 三类（无对应面，不建清单）。
+- **分支等价**：`git diff --stat main origin/1.0` 为空——两分支同指
+  170b539，树逐字节一致，「1.0 由 main 测试覆盖」（2026-12-24 核实）。
+- 测试辅助注意：selective_scan 类 API 返回裸 tensor vs 元组的分支差异不触及
+  本包（三入口均返回裸 tensor）；mamba 批星号解包坑与本包无关。
 
 ## 7. 已知限制 / 边界
 

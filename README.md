@@ -1,13 +1,18 @@
 # hstu-attn-mars
 
-## 概述
+## 1. 概述
 
 HSTU（Hierarchical Sequential Transduction Unit）注意力是面向生成式推荐系统的高性能注意力内核：以逐点（pointwise）SiLU 激活替代 softmax、无行归一化，支持推荐序列特有的 context/target 结构掩码、滑动窗口/因果掩码与变长（jagged/varlen）批处理，并带完整反向传播。本仓将该算子移植到 Mars HTHPCC 栈：API 契约对齐参考 HSTU attention 包，内核以 hcTriton 重写为 varlen 前向/后向 Triton kernel（纯 Python 包，无 native extension）。
 
 > 上游源（语义参照）：[facebookresearch/generative-recommenders](https://github.com/facebookresearch/generative-recommenders)（Apache-2.0）。
-> **Mars 版本**：`hstu_attn1.0-hpcc3.10.2.6`——本仓发布版本标识；其余版本线信息见 tags 与 [AGENTS.md](AGENTS.md)。
 
-## 特性
+**版本**：
+
+| 分支 | 版本 | 特性要点 |
+|---|---|---|
+| `main` / `1.0` | 1.0 | varlen fwd/bwd、fp16/bf16、全部窗口/context-target 掩码、hcTriton 后端 |
+
+## 2. 特性
 
 **支持**：
 - `hstu_attn_varlen_func` / `hstu_attn_qkvpacked_func`：变长前向 + 反向（dq/dk/dv），autograd 集成
@@ -18,7 +23,7 @@ HSTU（Hierarchical Sequential Transduction Unit）注意力是面向生成式�
 - `alpha`（QK^T 缩放）、`scaling_seqlen`（输出缩放，默认 max_seqlen_q）
 - 反向为确定性实现（tile 所有权划分，无原子累加）
 
-**不支持 / 已知限制**：
+**不支持 / 已知限制**（逐条原因见 `mars/reports/` 清单与 [AGENTS.md](AGENTS.md)）：
 - rab / drab（相对注意力偏置）：参考构建同样未编译该特性（报错行为对齐），本移植不提供
 - paged kv-cache 推理路径（`kv_cache`/`page_offsets`/`page_ids`/`last_page_lens`/`cu_seqlens_t`）：调用报 NotImplementedError
 - grouped-query attention（nheads_k < nheads）：不支持（显式报错；参考构建支持，见 AGENTS.md 已知限制）
@@ -28,13 +33,36 @@ HSTU（Hierarchical Sequential Transduction Unit）注意力是面向生成式�
 - FP8/HSTU-3 线：本世代 Mars GPU 无 FP8 硬件支持，不在移植范围
 - 自定义逐点函数钩子 `func`：不支持
 
-**分支与版本特性**：
+## 3. 功能
 
-| 分支 | 版本 | 特性要点 |
-|---|---|---|
-| `main` | 1.0 | varlen fwd/bwd、fp16/bf16、全部窗口/context-target 掩码、hcTriton 后端 |
+**核心功能**：
+- 生成式推荐 HSTU 序列编码器的注意力层（算子级）：varlen/jagged 批处理前向与反向、
+  context/target 结构掩码、滑动窗口/因果/对角掩码、pointwise silu 聚合（无 softmax）
+- 使用场景：训练与常规（非分页）推理；训练侧 autograd 全集成，反向确定性（逐位可复现）
 
-## 编译
+**测试覆盖情况**（涉及类别：算子、函数 API；清单见 `mars/reports/`，复现入口
+`mars/tests/run_all.sh`，逐项数据在 [AGENTS.md](AGENTS.md)）：
+- 算子：**16/23 支持（69.6%）**；双轨 A（vs fp32 torch 参考）**64/64 用例通过**，
+  双轨 B（vs 厂商参考 oracle）**14/14 通过**（另 2 项错误契约一致 SKIP）——
+  [ops-coverage.md](mars/reports/ops-coverage.md)
+- 函数 API：**函数级 5/5（100%）**（参考契约 3 入口全提供 + 2 附加参考实现），
+  **参数级 35/48（72.9%）**，错误契约 11/11 对齐——[api-coverage.md](mars/reports/api-coverage.md)
+
+## 4. 提示词
+
+```text
+在 Mars HTHPCC 真机上对 hstu-attn-mars 做功能测试：
+1. 检测环境：/opt/hpcc 在位、ht-smi 确认目标 GPU 空闲、HPCC_PATH=/opt/hpcc；
+2. 编译：python3 setup.py bdist_wheel -d dist（纯 Python，无设备编译链）；
+3. 安装：pip install --no-index --no-deps dist/hstu_attn-*.whl；
+4. 测试：flock -w 7200 /home/test/.gpu-test.lock bash mars/tests/run_all.sh
+   （CPU 单测 + GPU 双轨 A vs fp32 参考 + 双轨 B vs 厂商 oracle）；
+5. 收尾：ht-smi 确认 Process 段无残留。
+```
+
+完整版与约束见 [mars/PROMPT.md](mars/PROMPT.md)。
+
+## 5. 编译
 
 前置条件：Python ≥ 3.10 + setuptools（纯 Python 包，无需 GPU 与 CUDA 工具链）；运行需 Mars 版 torch 与 hcTriton。
 
@@ -44,16 +72,17 @@ python3 setup.py bdist_wheel -d dist
 
 完整构建环境、依赖与实机注意事项见 [AGENTS.md](AGENTS.md)。
 
-## 验证
+## 6. 验证
 
 ```bash
-python3 tests/test_reference_cpu.py     # CPU：参考语义/掩码结构/接口校验
-python3 tests/test_gpu_track_a.py       # GPU：kernel vs fp32 torch 参考（前向/反向全配置）
+python3 mars/tests/test_reference_cpu.py     # CPU：参考语义/掩码结构/接口校验
+python3 mars/tests/test_gpu_track_a.py       # GPU：kernel vs fp32 torch 参考（前向/反向全配置）
+bash mars/tests/run_all.sh                   # 一键：CPU + 双轨 A + 双轨 B（厂商 oracle 在位时）
 ```
 
 测试条件：Mars GPU；fp16 判过线 max|diff| ≤ 2e-2、bf16 ≤ 5e-2（vs fp32 参考）；逐项数据在 [AGENTS.md](AGENTS.md)。
 
-## 运行
+## 7. 运行（Demo）
 
 ```bash
 pip install hstu_attn-1.0+hstu_attn1.0-hpcc3.10.2.6-py3-none-any.whl
@@ -68,11 +97,25 @@ print(out.shape)
 "
 ```
 
-- Demo 案例：上述单序列因果注意力调用；变长/context-target 示例见 `tests/test_gpu_track_a.py`
+- Demo 案例：上述单序列因果注意力调用；变长/context-target 示例见 `mars/tests/test_gpu_track_a.py`
 - 模型：生成式推荐 HSTU 序列编码器的注意力层（算子级，不含完整推荐管线）
 - 算子性能：见 [AGENTS.md](AGENTS.md) 验证状态节
 
-## Release 情况
+## 8. Requirements
+
+**硬件**：Mars GPU。
+
+**软件门槛**：HTHPCC SDK ≥ 3.10.2.6（含 /opt/hpcc 工具链，hcTriton JIT 所需）。
+
+**关键依赖**（精确版本锁定见 [mars/requirements.txt](mars/requirements.txt)，安装脚本 [mars/scripts/install_deps.sh](mars/scripts/install_deps.sh)，离线感知）：
+
+| 依赖 | 版本 |
+|---|---|
+| torch（Mars 构建） | 2.13.1 |
+| triton（hcTriton） | 3.6.0 |
+| Python | ≥ 3.10 |
+
+## 9. Release 情况
 
 各版本以 tag 发布，预编译 wheel 见附件；见 [Releases](../../releases) 页。
 许可与引用：见 [LICENSE](LICENSE)（Apache-2.0）；若对您的研究有帮助，请引用原始工作：
@@ -86,7 +129,7 @@ print(out.shape)
 }
 ```
 
-## Disclaimer / 免责声明
+## 免责声明
 
 本仓库代码基于上游开源项目适配修改，仅供研究测试使用。运行产生的任何系统异常、GPU 硬件损坏、数据丢失等风险，均由使用者自行承担，仓库维护者不承担相关责任。使用即表示同意本声明。联系邮箱：labelnet@foxmail.com。
 
