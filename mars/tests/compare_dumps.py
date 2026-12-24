@@ -1,5 +1,5 @@
 # Compare two dump directories (vendor oracle vs this port).
-# Usage: python tests/compare_dumps.py <vendor_dir> <ours_dir> [--tol 2e-2]
+# Usage: python mars/tests/compare_dumps.py <vendor_dir> <ours_dir> [--tol 2e-2]
 #
 # SPDX-License-Identifier: Apache-2.0
 import argparse

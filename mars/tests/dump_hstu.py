@@ -4,12 +4,19 @@
 # the current interpreter — so the SAME script run under the vendor oracle
 # venv and under this port's venv produces comparable dumps.
 #
-# Usage: python tests/dump_hstu.py --out <dir> [--tag <name>] [--cases a,b,c]
+# Run conditions: Mars GPU required. HPCC_PATH is auto-exported below
+# (before the torch import). Run once per venv (vendor oracle + this port),
+# then compare with compare_dumps.py. One-click entry: mars/tests/run_all.sh.
+#
+# Usage: python mars/tests/dump_hstu.py --out <dir> [--tag <name>] [--cases a,b,c]
 #
 # SPDX-License-Identifier: Apache-2.0
 import argparse
 import os
 import sys
+
+# Auto-export HPCC_PATH (Mars torch gates USE_HPCC on it) — before torch import.
+os.environ.setdefault("HPCC_PATH", "/opt/hpcc")
 
 import torch
 

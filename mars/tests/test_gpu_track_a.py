@@ -2,17 +2,26 @@
 # torch reference (hstu_attn.reference). Track B (vs vendor oracle) uses
 # dump_hstu.py + compare_dumps.py across the two venvs.
 #
-# Usage (GPU machine):
-#   python tests/test_gpu_track_a.py [--quick]
+# Run conditions: Mars GPU required (CUDA_VISIBLE_DEVICES to select the
+# card); HPCC_PATH is auto-exported below (before the torch import) so the
+# Mars torch build picks up its hpcc backend even when the shell did not
+# set it. One-click entry: mars/tests/run_all.sh. hcTriton JIT compiles
+# kernels on first run (heavy; HTCC_TOOLCHAIN_PROGRAM_TIMEOUT applies).
+#
+# Usage (GPU machine, from the tree root):
+#   python mars/tests/test_gpu_track_a.py [--quick]
 #
 # SPDX-License-Identifier: Apache-2.0
 import argparse
 import sys
 import os
 
+# Auto-export HPCC_PATH (Mars torch gates USE_HPCC on it) — before torch import.
+os.environ.setdefault("HPCC_PATH", "/opt/hpcc")
+
 import torch
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 import hstu_attn  # this port
 from hstu_attn import hstu_attn_varlen_func, hstu_attn_qkvpacked_func

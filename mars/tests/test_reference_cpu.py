@@ -1,14 +1,23 @@
-# CPU-only unit tests for the HSTU reference semantics (no GPU needed).
-# Run: python tests/test_reference_cpu.py   (from the tree root, with torch)
+# CPU-only unit tests for the HSTU reference semantics.
+#
+# Run conditions: any machine with torch (no GPU required). One-click entry:
+# mars/tests/run_all.sh. HPCC_PATH is auto-exported below (before the torch
+# import) so the Mars torch build picks up its hpcc backend even when the
+# shell did not set it.
+#
+# Run: python mars/tests/test_reference_cpu.py   (from the tree root)
 #
 # SPDX-License-Identifier: Apache-2.0
 import sys
 import os
 
+# Auto-export HPCC_PATH (Mars torch gates USE_HPCC on it) — before torch import.
+os.environ.setdefault("HPCC_PATH", "/opt/hpcc")
+
 import torch
 import torch.nn.functional as F
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
 from hstu_attn.reference import (
     hstu_attn_ref,
@@ -133,11 +142,14 @@ def test_interface_validation():
         check("paged raises", False)
     except NotImplementedError:
         check("paged raises", True)
+    # the flash None path is supported (numerics covered on GPU); the
+    # CPU-checkable contract is the explicit jagged_mask rejection
     try:
-        hstu_attn.flash_attn_varlen_func(q, k, v, cu1, cu1, 4, 4)
-        check("flash stub raises", False)
+        hstu_attn.flash_attn_varlen_func(
+            q, k, v, cu1, cu1, 4, 4, jagged_mask=torch.ones(1, 4, 4))
+        check("flash jagged_mask raises", False)
     except NotImplementedError:
-        check("flash stub raises", True)
+        check("flash jagged_mask raises", True)
 
 
 def test_silu_semantics_anchor():
