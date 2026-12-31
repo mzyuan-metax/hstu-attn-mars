@@ -1,88 +1,96 @@
 # hstu-attn-mars
 
-## 1. 概述
+[中文版](README_CN.md)
 
-HSTU（Hierarchical Sequential Transduction Unit）注意力是面向生成式推荐系统的高性能注意力内核：以逐点（pointwise）SiLU 激活替代 softmax、无行归一化，支持推荐序列特有的 context/target 结构掩码、滑动窗口/因果掩码与变长（jagged/varlen）批处理，并带完整反向传播。本仓将该算子移植到 Mars HTHPCC 栈：API 契约对齐参考 HSTU attention 包，内核以 hcTriton 重写为 varlen 前向/后向 Triton kernel（纯 Python 包，无 native extension）。
+## 1. Overview
 
-> 上游源（语义参照）：[facebookresearch/generative-recommenders](https://github.com/facebookresearch/generative-recommenders)（Apache-2.0）。
+HSTU (Hierarchical Sequential Transduction Unit) attention is a high-performance attention kernel for generative recommender systems, with a full backward pass. Key characteristics:
+1. Pointwise SiLU aggregation instead of softmax; no row normalization.
+2. Recommendation-sequence-specific masks: context/target structural masks, sliding-window / causal masks, diagonal-only windows.
+3. Jagged (varlen) batched variable-length sequences.
 
-**版本**：
+This repository ports the operator to the Mars HTHPCC stack:
+1. The reference HSTU attention package is a prebuilt native wheel whose kernel sources are unavailable, so this port keeps its **Python API contract** (function signatures, argument validation, error messages, autograd shape).
+2. The kernels are **rewritten in hcTriton** as varlen forward/backward Triton kernels — a pure-Python package (`py3-none-any`) with no native extension.
+3. Semantics were reverse-engineered from the vendor reference wheel and verified on two tracks: vs fp32 torch reference, and vs vendor reference oracle.
 
-| 分支 | 版本 | 特性要点 |
+> Upstream source (semantic reference): [facebookresearch/generative-recommenders](https://github.com/facebookresearch/generative-recommenders) (Apache-2.0).
+
+### Version
+
+| Branch | Version | Highlights |
 |---|---|---|
-| `main` / `1.0` | 1.0 | varlen fwd/bwd、fp16/bf16、全部窗口/context-target 掩码、hcTriton 后端 |
+| `main` / `1.0` | 1.0 | varlen fwd/bwd, fp16/bf16, all window / context-target masks, hcTriton backend |
 
-## 2. 特性
+> Version lines and release identifiers: see tags and [AGENTS.md](AGENTS.md); this
+> section records upstream versions only.
 
-**支持**：
-- `hstu_attn_varlen_func` / `hstu_attn_qkvpacked_func`：变长前向 + 反向（dq/dk/dv），autograd 集成
-- 数据类型：FP16、BF16；head dim：32 / 64 / 128 / 256（value 维须与 query 维一致，对齐参考构建）
-- 掩码：全注意力（`(-1,-1)`）、因果（`(-1,0)`）、滑动窗口局部（left/right）、仅对角（`(0,0)`）
-- delta_q（`seqlen_q <= seqlen_k`，query 末位对齐 key 序列）
-- context/target 结构掩码：`num_contexts` / `num_targets` / `target_group_size`（context 块内双向、target 组内因果）
-- `alpha`（QK^T 缩放）、`scaling_seqlen`（输出缩放，默认 max_seqlen_q）
-- 反向为确定性实现（tile 所有权划分，无原子累加）
+## 2. Features
 
-**不支持 / 已知限制**（逐条原因见 `mars/reports/` 清单与 [AGENTS.md](AGENTS.md)）：
-- rab / drab（相对注意力偏置）：参考构建同样未编译该特性（报错行为对齐），本移植不提供
-- paged kv-cache 推理路径（`kv_cache`/`page_offsets`/`page_ids`/`last_page_lens`/`cu_seqlens_t`）：调用报 NotImplementedError
-- grouped-query attention（nheads_k < nheads）：不支持（显式报错；参考构建支持，见 AGENTS.md 已知限制）
-- 显式 `jagged_mask` 的 flash 路径：不支持
-- `flash_attn_varlen_func`（jagged_mask=None 路径）：`out = silu(QK^T) @ V / divideNs` + 窗口带掩码；
-  `causal` 参数在该路径为 no-op（对齐参考构建行为）；显式 `jagged_mask` 不支持
-- FP8/HSTU-3 线：本世代 Mars GPU 无 FP8 硬件支持，不在移植范围
-- 自定义逐点函数钩子 `func`：不支持
+**Supported**:
+1. `hstu_attn_varlen_func` / `hstu_attn_qkvpacked_func`: varlen forward + backward (dq/dk/dv), autograd integration.
+2. Data types: FP16, BF16; head dims: 32 / 64 / 128 / 256 (value dim must match the query dim, aligned with the reference build).
+3. Masks: full attention (`(-1,-1)`), causal (`(-1,0)`), sliding-window local (left/right), diagonal-only (`(0,0)`).
+4. delta_q (`seqlen_q <= seqlen_k`, query tail-aligned to the key sequence).
+5. Context/target structural masks: `num_contexts` / `num_targets` / `target_group_size` (bidirectional within the context block, causal within target groups).
+6. `alpha` (QK^T scaling) and `scaling_seqlen` (output scaling, default `max_seqlen_q`).
+7. Deterministic backward (tile-ownership partitioning, no atomic accumulation).
 
-## 3. 功能
+**Not supported / known limitations** (per-item reasons in the `mars/reports/` lists and [AGENTS.md](AGENTS.md)):
+1. rab / drab (relative attention bias): the reference build also ships without this feature compiled in (error behavior aligned); not provided by this port.
+2. Paged kv-cache inference path (`kv_cache`/`page_offsets`/`page_ids`/`last_page_lens`/`cu_seqlens_t`): raises NotImplementedError.
+3. Grouped-query attention (nheads_k < nheads): not supported (explicit error; the reference build supports it — see AGENTS.md known limitations).
+4. Flash path with explicit `jagged_mask`: not supported.
+5. `flash_attn_varlen_func` (jagged_mask=None path): `out = silu(QK^T) @ V / divideNs` plus window-band mask; the `causal` argument is a no-op on this path (aligned with reference build behavior).
+6. FP8 / HSTU-3 line: no FP8 hardware support on this generation of Mars GPU; out of porting scope.
+7. Custom pointwise function hook `func`: not supported.
 
-**核心功能**：
-- 生成式推荐 HSTU 序列编码器的注意力层（算子级）：varlen/jagged 批处理前向与反向、
-  context/target 结构掩码、滑动窗口/因果/对角掩码、pointwise silu 聚合（无 softmax）
-- 使用场景：训练与常规（非分页）推理；训练侧 autograd 全集成，反向确定性（逐位可复现）
+## 3. Functionality
 
-**测试覆盖情况**（涉及类别：算子、函数 API；清单见 `mars/reports/`，复现入口
-`mars/tests/run_all.sh`，逐项数据在 [AGENTS.md](AGENTS.md)）：
-- 算子：**16/23 支持（69.6%）**；双轨 A（vs fp32 torch 参考）**64/64 用例通过**，
-  双轨 B（vs 厂商参考 oracle）**14/14 通过**（另 2 项错误契约一致 SKIP）——
-  [ops-coverage.md](mars/reports/ops-coverage.md)
-- 函数 API：**函数级 5/5（100%）**（参考契约 3 入口全提供 + 2 附加参考实现），
-  **参数级 35/48（72.9%）**，错误契约 11/11 对齐——[api-coverage.md](mars/reports/api-coverage.md)
+**Core functionality**:
+1. Attention layer of the HSTU sequence encoder for generative recommender systems (operator level): varlen/jagged batched forward and backward, context/target structural masks, sliding-window / causal / diagonal masks, pointwise silu aggregation (no softmax).
+2. Use cases: training and regular (non-paged) inference; full autograd integration on the training side, deterministic (bit-reproducible) backward.
 
-## 4. 提示词
+**Test coverage** (categories covered by this project: operators and function APIs; lists in `mars/reports/`, one-shot runner `mars/tests/run_all.sh`, per-item data in [AGENTS.md](AGENTS.md)):
+
+| Coverage category | Result | List |
+|---|---|---|
+| Operators | 16/23 supported (69.6%); track A (vs fp32 torch reference) 64/64 pass; track B (vs vendor reference oracle) 14/14 pass (+ 2 error-contract SKIPs with consistent behavior) | [ops-coverage.md](mars/reports/ops-coverage.md) |
+| Function APIs | function level 5/5 (100%); parameter level 35/48 (72.9%); error contracts 11/11 aligned | [api-coverage.md](mars/reports/api-coverage.md) |
+
+## 4. Prompt
+
+Copy the prompt below to an AI agent (full version and constraints: [mars/PROMPT.md](mars/PROMPT.md)):
 
 ```text
-在 Mars HTHPCC 真机上对 hstu-attn-mars 做功能测试：
-1. 检测环境：/opt/hpcc 在位、ht-smi 确认目标 GPU 空闲、HPCC_PATH=/opt/hpcc；
-2. 编译：python3 setup.py bdist_wheel -d dist（纯 Python，无设备编译链）；
-3. 安装：pip install --no-index --no-deps dist/hstu_attn-*.whl；
-4. 测试：flock -w 7200 /home/test/.gpu-test.lock bash mars/tests/run_all.sh
-   （CPU 单测 + GPU 双轨 A vs fp32 参考 + 双轨 B vs 厂商 oracle）；
-5. 收尾：ht-smi 确认 Process 段无残留。
+Functional-test hstu-attn-mars on a Mars HTHPCC machine:
+1. Detect the environment: /opt/hpcc in place, ht-smi confirms the target GPU is idle, HPCC_PATH=/opt/hpcc;
+2. Build: python3 setup.py bdist_wheel -d dist (pure Python, no device toolchain);
+3. Install: pip install --no-index --no-deps dist/hstu_attn-*.whl;
+4. Test: flock -w 7200 /home/test/.gpu-test.lock bash mars/tests/run_all.sh
+   (CPU unit tests + GPU track A vs fp32 reference + track B vs vendor oracle);
+5. Wrap up: ht-smi confirms no leftover processes.
 ```
 
-完整版与约束见 [mars/PROMPT.md](mars/PROMPT.md)。
-
-## 5. 编译
-
-前置条件：Python ≥ 3.10 + setuptools（纯 Python 包，无需 GPU 与 CUDA 工具链）；运行需 Mars 版 torch 与 hcTriton。
+## 5. Build
 
 ```bash
 python3 setup.py bdist_wheel -d dist
 ```
 
-完整构建环境、依赖与实机注意事项见 [AGENTS.md](AGENTS.md)。
+> Prerequisites: Python ≥ 3.10 + setuptools (pure-Python package; no GPU or CUDA toolchain needed to build); the runtime requires Mars-build torch and hcTriton. Full build environment, dependencies and on-machine notes: [AGENTS.md](AGENTS.md); dependencies see section 8.
 
-## 6. 验证
+## 6. Verification
 
 ```bash
-python3 mars/tests/test_reference_cpu.py     # CPU：参考语义/掩码结构/接口校验
-python3 mars/tests/test_gpu_track_a.py       # GPU：kernel vs fp32 torch 参考（前向/反向全配置）
-bash mars/tests/run_all.sh                   # 一键：CPU + 双轨 A + 双轨 B（厂商 oracle 在位时）
+python3 mars/tests/test_reference_cpu.py     # CPU: reference semantics / mask structure / interface checks
+python3 mars/tests/test_gpu_track_a.py       # GPU: kernel vs fp32 torch reference (all fwd/bwd configs)
+bash mars/tests/run_all.sh                   # one-shot: CPU + track A + track B (when the vendor oracle is present)
 ```
 
-测试条件：Mars GPU；fp16 判过线 max|diff| ≤ 2e-2、bf16 ≤ 5e-2（vs fp32 参考）；逐项数据在 [AGENTS.md](AGENTS.md)。
+> Test conditions: Mars GPU; pass thresholds fp16 max|diff| ≤ 2e-2, bf16 ≤ 5e-2 (vs fp32 reference); per-item data in [AGENTS.md](AGENTS.md).
 
-## 7. 运行（Demo）
+## 7. Run (Demo)
 
 ```bash
 pip install hstu_attn-1.0+hstu_attn1.0-hpcc3.10.2.6-py3-none-any.whl
@@ -97,28 +105,27 @@ print(out.shape)
 "
 ```
 
-- Demo 案例：上述单序列因果注意力调用；变长/context-target 示例见 `mars/tests/test_gpu_track_a.py`
-- 模型：生成式推荐 HSTU 序列编码器的注意力层（算子级，不含完整推荐管线）
-- 算子性能：见 [AGENTS.md](AGENTS.md) 验证状态节
+1. Demo case: the single-sequence causal attention call above; varlen / context-target examples in `mars/tests/test_gpu_track_a.py`.
+2. Model: attention layer of the HSTU sequence encoder for generative recommender systems (operator level; the full recommendation pipeline is out of scope).
+3. Operator performance: baseline and optimization ledger in [mars/PERF.md](mars/PERF.md) and the verification-status section of [AGENTS.md](AGENTS.md).
 
 ## 8. Requirements
 
-**硬件**：Mars GPU。
+**Hardware**: Mars GPU.
 
-**软件门槛**：HTHPCC SDK ≥ 3.10.2.6（含 /opt/hpcc 工具链，hcTriton JIT 所需）。
+**Software baseline**: HTHPCC SDK ≥ 3.10.2.6 (includes the /opt/hpcc toolchain required by hcTriton JIT; exact build versions in [AGENTS.md](AGENTS.md)).
 
-**关键依赖**（精确版本锁定见 [mars/requirements.txt](mars/requirements.txt)，安装脚本 [mars/scripts/install_deps.sh](mars/scripts/install_deps.sh)，离线感知）：
+**Key dependencies** (exact pins in [mars/requirements.txt](mars/requirements.txt); installer [mars/scripts/install_deps.sh](mars/scripts/install_deps.sh), offline-aware):
 
-| 依赖 | 版本 |
+| Dependency | Version |
 |---|---|
-| torch（Mars 构建） | 2.13.1 |
-| triton（hcTriton） | 3.6.0 |
-| Python | ≥ 3.10 |
+| torch (Mars build) | 2.13.1 |
+| triton (hcTriton) | 3.6.0 |
 
-## 9. Release 情况
+## 9. Release
 
-各版本以 tag 发布，预编译 wheel 见附件；见 [Releases](../../releases) 页。
-许可与引用：见 [LICENSE](LICENSE)（Apache-2.0）；若对您的研究有帮助，请引用原始工作：
+Each version is released as a tag with a prebuilt wheel attached; see the [Releases](../../releases) page.
+License and citation: see [LICENSE](LICENSE) (Apache-2.0); if this work helps your research, please cite the original paper:
 
 ```bibtex
 @inproceedings{zhai2024hstu,
@@ -129,7 +136,7 @@ print(out.shape)
 }
 ```
 
-## 免责声明
+## Disclaimer
 
 本仓库代码基于上游开源项目适配修改，仅供研究测试使用。运行产生的任何系统异常、GPU 硬件损坏、数据丢失等风险，均由使用者自行承担，仓库维护者不承担相关责任。使用即表示同意本声明。联系邮箱：labelnet@foxmail.com。
 
